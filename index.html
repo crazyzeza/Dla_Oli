@@ -1,0 +1,294 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<title>Rose</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Great+Vibes&display=swap">
+<style>
+  :root { --bg: #000; color-scheme: dark; box-sizing: border-box;
+          padding-top: env(safe-area-inset-top, 0px); padding-bottom: env(safe-area-inset-bottom, 0px); }
+  html, body { height: 100%; margin: 0; background: var(--bg); overflow: hidden; }
+  canvas { display: block; width: 100%; height: 100%; object-fit: contain; background: #000; }
+</style>
+</head>
+<body>
+<canvas id="c" width="800" height="800"></canvas>
+<script>
+(function () {
+  const N = 70000, PI = Math.PI;
+  // timeline (seconds)
+  const T_DOT = 0.8, T_GROW = 3.8, T_SPIN = 7.8, T_BLOW = 9.8, T_COLLAPSE = 11.2, T_LOOP = 12.0;
+  const TX0 = 3.4;                       // when the greeting starts forming
+
+  let seed = 7;
+  function rand() { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }
+  function randn() { const u = 1 - rand(), v = rand(); return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * PI * v); }
+  const uni = (a, b) => a + (b - a) * rand();
+  const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+  const smooth = (a, b, t) => { const u = clamp((t - a) / (b - a), 0, 1); return u * u * (3 - 2 * u); };
+  const mod = (a, b) => ((a % b) + b) % b;
+
+  // ---- the rose (Nylander rose surface) as particles ----
+  const px = new Float32Array(N), py = new Float32Array(N), pz = new Float32Array(N);
+  const cr = new Float32Array(N), cg = new Float32Array(N), cb = new Float32Array(N);
+  const order = new Float32Array(N), bstart = new Float32Array(N);
+  const vx = new Float32Array(N), vy = new Float32Array(N), vz = new Float32Array(N);
+  const deep = [140, 18, 70], mid = [235, 95, 150], light = [255, 205, 225];
+  let minX = 1e9, maxX = -1e9;
+  for (let i = 0; i < N; i++) {
+    const r = Math.pow(rand(), 0.65);
+    const th = uni(-0.5 * PI, 14 * PI);
+    const phi = (PI / 2) * Math.exp(-th / (8 * PI));
+    const q = (5 / 4) * Math.pow(1 - mod(3.6 * th, 2 * PI) / PI, 2) - 0.25;
+    const h = 1 - 0.5 * q * q;
+    const y = 1.95653 * r * r * Math.pow(1.27689 * r - 1, 2) * Math.sin(phi);
+    const R = h * (r * Math.sin(phi) + y * Math.cos(phi));
+    px[i] = R * Math.sin(th);
+    py[i] = h * (r * Math.cos(phi) - y * Math.sin(phi)) - 0.45;
+    pz[i] = R * Math.cos(th);
+    if (px[i] < minX) minX = px[i]; if (px[i] > maxX) maxX = px[i];
+    const edge = clamp((R - 0.25) / 0.75, 0, 1);
+    const t = clamp(0.1 + 0.9 * Math.pow(edge, 1.1) + randn() * 0.03, 0, 1);
+    let c0, c1, u;
+    if (t < 0.55) { c0 = deep; c1 = mid; u = t / 0.55; } else { c0 = mid; c1 = light; u = (t - 0.55) / 0.45; }
+    const j = uni(0.75, 1.1);
+    cr[i] = clamp((c0[0] + (c1[0] - c0[0]) * u) * j, 0, 255);
+    cg[i] = clamp((c0[1] + (c1[1] - c0[1]) * u) * j, 0, 255);
+    cb[i] = clamp((c0[2] + (c1[2] - c0[2]) * u) * j, 0, 255);
+    order[i] = clamp(((th + 0.5 * PI) / (14.5 * PI)) * 0.8 + r * 0.2, 0, 1);
+  }
+  for (let i = 0; i < N; i++) {
+    const xn = (px[i] - minX) / (maxX - minX + 1e-9);
+    bstart[i] = xn * 0.9 + uni(0, 0.4);
+    vx[i] = uni(0.6, 2.4); vy[i] = randn() * 0.45; vz[i] = randn() * 0.45;
+  }
+
+  // ---- canvas + layout (adapts to phone / desktop) ----
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+  const off = document.createElement('canvas');
+  const octx = off.getContext('2d');
+  const small = document.createElement('canvas');
+  const sctx = small.getContext('2d');
+  const hasFilter = 'filter' in ctx;
+  let W = 800, H = 800, U = 800, CX = 400, CY = 300, NUSE = N, portrait = false;
+  let img, buf, depthBuf;
+
+  // ---- greeting as particles ----
+  let M = 0, tx, ty, ox, oy, tcr, tcg, tcb, tdelay, tsw, tpx, tpy, tph, tbs, tvx, tvy;
+  const TEXT = 'Wszystkiego najlepszego Ola';
+  let layoutId = 0;
+
+  function buildText(id) {
+    if (id !== layoutId) return;
+    const tc = document.createElement('canvas'); tc.width = W; tc.height = H;
+    const x = tc.getContext('2d');
+    const fam = '"Great Vibes", "Segoe Script", "Brush Script MT", cursive';
+    const lines = portrait ? [['Wszystkiego najlepszego', 1], ['Ola', 1.7]] : [[TEXT, 1]];
+    const target = W * (portrait ? 0.9 : 0.84);
+    x.font = '100px ' + fam;
+    let fs = 100 * target / x.measureText(lines[0][0]).width;
+    fs = Math.min(fs, portrait ? 120 : 110);
+    x.textAlign = 'center'; x.textBaseline = 'middle'; x.fillStyle = '#fff';
+    let ly = CY + 0.45 * U;
+    for (let li = 0; li < lines.length; li++) {
+      const f = fs * lines[li][1];
+      if (li > 0) ly += fs * 0.55 + f * 0.5;
+      x.font = f + 'px ' + fam;
+      x.fillText(lines[li][0], W / 2, ly);
+    }
+    const data = x.getImageData(0, 0, W, H).data;
+    const stride = portrait ? 1 : 2;
+    const pts = [];
+    for (let yy = 0; yy < H; yy += stride)
+      for (let xx = 0; xx < W; xx += stride)
+        if (data[(yy * W + xx) * 4 + 3] > 110) pts.push(xx + rand() - 0.5, yy + rand() - 0.5);
+    const n = pts.length / 2;
+    const A = () => new Float32Array(n);
+    const _tx = A(), _ty = A(), _ox = A(), _oy = A(), _r = A(), _g = A(), _b = A(), _d = A(),
+          _sw = A(), _px = A(), _py = A(), _ph = A(), _bs = A(), _vx = A(), _vy = A();
+    let mn = 1e9, mx = -1e9;
+    for (let i = 0; i < n; i++) { const v = pts[i * 2]; if (v < mn) mn = v; if (v > mx) mx = v; }
+    for (let i = 0; i < n; i++) {
+      _tx[i] = pts[i * 2]; _ty[i] = pts[i * 2 + 1];
+      const a = rand() * 2 * PI, rad = 0.07 * U * Math.sqrt(rand());
+      _ox[i] = CX + Math.cos(a) * rad; _oy[i] = CY + Math.sin(a) * rad;
+      const xn = (_tx[i] - mn) / (mx - mn + 1e-9);
+      _d[i] = xn * 1.3 + rand() * 0.3;
+      _bs[i] = xn * 0.9 + uni(0, 0.4);
+      const dx = _tx[i] - _ox[i], dy = _ty[i] - _oy[i], L = Math.hypot(dx, dy) + 1e-9;
+      _px[i] = -dy / L; _py[i] = dx / L;
+      _sw[i] = uni(0.05, 0.17) * U * (rand() < 0.5 ? -1 : 1);
+      _ph[i] = rand() * 6.283;
+      _vx[i] = uni(0.6, 2.4); _vy[i] = randn() * 0.45;
+      const u = Math.pow(rand(), 0.7), j = uni(0.85, 1.1);
+      _r[i] = clamp((mid[0] + (light[0] - mid[0]) * u) * j, 0, 255);
+      _g[i] = clamp((mid[1] + (light[1] - mid[1]) * u) * j, 0, 255);
+      _b[i] = clamp((mid[2] + (light[2] - mid[2]) * u) * j, 0, 255);
+    }
+    tx = _tx; ty = _ty; ox = _ox; oy = _oy; tcr = _r; tcg = _g; tcb = _b; tdelay = _d;
+    tsw = _sw; tpx = _px; tpy = _py; tph = _ph; tbs = _bs; tvx = _vx; tvy = _vy;
+    M = n;
+  }
+
+  function setup() {
+    const ar = window.innerHeight / Math.max(window.innerWidth, 1);
+    portrait = ar > 1.15;
+    if (portrait) {
+      W = 560; H = Math.round(clamp(W * ar, W * 1.15, W * 2.3)); U = W * 1.04; NUSE = 45000;
+    } else {
+      W = H = 800; U = 800; NUSE = N;
+    }
+    canvas.width = W; canvas.height = H;
+    off.width = W; off.height = H;
+    img = octx.createImageData(W, H); buf = img.data;
+    depthBuf = new Float32Array(W * H);
+    small.width = Math.ceil(W / 8); small.height = Math.ceil(H / 8);
+    const extra = portrait ? 0.17 * U : 0;
+    CX = W / 2; CY = H / 2 - 0.13 * U - extra / 2;
+    M = 0;
+    const id = ++layoutId;
+    const go = () => buildText(id);
+    if (document.fonts && document.fonts.load) {
+      Promise.race([document.fonts.load('100px "Great Vibes"', TEXT), new Promise(r => setTimeout(r, 2500))]).then(go, go);
+    } else { go(); }
+  }
+  setup();
+  let rt = 0;
+  window.addEventListener('resize', () => { clearTimeout(rt); rt = setTimeout(setup, 250); });
+
+  const CAM = 3.6;
+
+  function render(t) {
+    t = t % T_LOOP;
+    const grow = smooth(T_DOT, T_GROW, t);
+    const scale = 0.04 + 0.96 * Math.pow(grow, 1.15);
+    const lim = grow * 1.05;
+    const ang = 0.9 * t, tilt = 0.42 + 0.08 * Math.sin(t * 0.9);
+    const ca = Math.cos(ang), sa = Math.sin(ang), ct = Math.cos(tilt), st = Math.sin(tilt);
+    const blow = t > T_SPIN, tb = t - T_SPIN;
+    const k = t > T_BLOW ? smooth(T_BLOW, T_COLLAPSE, t) : 0;
+    const d = t > T_COLLAPSE ? 1 - smooth(T_COLLAPSE, T_LOOP - 0.3, t) : 1;
+    const U42 = 0.42 * U;
+
+    buf.fill(0);
+    depthBuf.fill(-1e9);
+
+    for (let i = 0; i < NUSE; i++) {
+      if (order[i] > lim) continue;
+      let x = px[i], y = py[i], z = pz[i];
+      let r = cr[i], g = cg[i], b = cb[i], a = 1;
+      if (blow) {
+        const life = Math.max(tb - bstart[i] * 0.9, 0);
+        if (life >= 1.9 && Math.random() >= 0.25) continue;
+        const f = Math.pow(life, 1.6) * 0.9;
+        x += vx[i] * f; y += vy[i] * f; z += vz[i] * f;
+        const gold = clamp(life * 1.4, 0, 1);
+        r = r * (1 - gold) + 255 * gold; g = g * (1 - gold) + 190 * gold; b = b * (1 - gold) + 40 * gold;
+        a = clamp(1 - life * 0.45, 0.12, 1);
+        if (t > T_BLOW) {
+          x *= 1 - k; y *= 1 - k; z *= 1 - k;
+          a *= 1 - 0.85 * k;
+          r = r * (1 - k) + 255 * k; g = g * (1 - k) + 235 * k; b = b * (1 - k) + 200 * k;
+        }
+      }
+      a *= d;
+      x *= scale; y *= scale; z *= scale;
+      const x1 = ca * x + sa * z, z1 = -sa * x + ca * z;
+      const y2 = ct * y - st * z1, z2 = st * y + ct * z1;
+      const persp = CAM / (CAM - z2);
+      const sx = CX + x1 * persp * U42;
+      const sy = CY - y2 * persp * U42;
+      if (!(sx > 1 && sx < W - 3 && sy > 1 && sy < H - 3)) continue;
+      const shade = (0.35 + 0.75 * clamp((z2 + 0.9) / 1.8, 0, 1)) * a;
+      const R = r * shade, G = g * shade, B = b * shade;
+      const ix = sx | 0, iy = sy | 0;
+      for (let dy = 0; dy < 2; dy++) {
+        for (let dx = 0; dx < 2; dx++) {
+          const p = (iy + dy) * W + ix + dx;
+          if (z2 > depthBuf[p]) {
+            depthBuf[p] = z2;
+            const o = p * 4;
+            buf[o] = R; buf[o + 1] = G; buf[o + 2] = B; buf[o + 3] = 255;
+          }
+        }
+      }
+    }
+
+    // greeting particles: fly out of the rose's heart, hold, then blow away with it
+    for (let j = 0; j < M; j++) {
+      const e = clamp((t - TX0 - tdelay[j]) / 1.4, 0, 1);
+      if (e <= 0) continue;
+      const ee = 1 - Math.pow(1 - e, 3);
+      let x = ox[j] + (tx[j] - ox[j]) * ee, y = oy[j] + (ty[j] - oy[j]) * ee;
+      const sw = Math.sin(PI * ee) * tsw[j];
+      x += sw * tpx[j]; y += sw * tpy[j];
+      let r = tcr[j], g = tcg[j], b = tcb[j], a = clamp(e * 2.5, 0, 1);
+      const fl = Math.sin(PI * ee) * 0.7;
+      r = r * (1 - fl) + 255 * fl; g = g * (1 - fl) + 190 * fl; b = b * (1 - fl) + 40 * fl;
+      if (e >= 1) a *= 0.8 + 0.2 * Math.sin(t * 3 + tph[j]);
+      if (blow) {
+        const life = Math.max(tb - tbs[j] * 0.9, 0);
+        if (life >= 1.9 && Math.random() >= 0.25) continue;
+        const f = Math.pow(life, 1.6) * 0.9 * U42;
+        x += tvx[j] * f; y += tvy[j] * f;
+        const gold = clamp(life * 1.4, 0, 1);
+        r = r * (1 - gold) + 255 * gold; g = g * (1 - gold) + 190 * gold; b = b * (1 - gold) + 40 * gold;
+        a *= clamp(1 - life * 0.45, 0.12, 1);
+        if (t > T_BLOW) {
+          x = CX + (x - CX) * (1 - k); y = CY + (y - CY) * (1 - k);
+          a *= 1 - 0.85 * k;
+          r = r * (1 - k) + 255 * k; g = g * (1 - k) + 235 * k; b = b * (1 - k) + 200 * k;
+        }
+      }
+      a *= d;
+      if (!(x > 1 && x < W - 3 && y > 1 && y < H - 3)) continue;
+      const R = r * a, G = g * a, B = b * a;
+      const ix = x | 0, iy = y | 0;
+      for (let dy = 0; dy < 2; dy++) {
+        for (let dx = 0; dx < 2; dx++) {
+          const p = (iy + dy) * W + ix + dx;
+          if (2 > depthBuf[p]) {
+            depthBuf[p] = 2;
+            const o = p * 4;
+            buf[o] = R; buf[o + 1] = G; buf[o + 2] = B; buf[o + 3] = 255;
+          }
+        }
+      }
+    }
+    octx.putImageData(img, 0, 0);
+
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.globalAlpha = 1;
+    ctx.filter = 'none';
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, W, H);
+    ctx.drawImage(off, 0, 0);
+
+    // glow
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.globalAlpha = 0.55;
+    if (hasFilter) {
+      ctx.filter = 'blur(' + (U / 90) + 'px)';
+      ctx.drawImage(off, 0, 0);
+      ctx.filter = 'none';
+    } else {
+      sctx.clearRect(0, 0, small.width, small.height);
+      sctx.drawImage(off, 0, 0, small.width, small.height);
+      ctx.imageSmoothingEnabled = true;
+      ctx.drawImage(small, 0, 0, W, H);
+    }
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = 'source-over';
+  }
+
+  const start = performance.now();
+  function loop(now) { render((now - start) / 1000); requestAnimationFrame(loop); }
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
